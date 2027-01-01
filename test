@@ -3,11 +3,9 @@ import { useCallback, useRef, useState } from "react";
 import axios from "axios";
 
 import useApi from "./useApi";
-import useCustomSnackbar from "../utils/useCustomSnackbar";
 import downloadFile from "../utils/DownloadUtils";
 
-const DEFAULT_ERROR =
-  "Unable to download the Excel file. Please try again.";
+const DEFAULT_ERROR = "Unable to download the Excel file. Please try again.";
 
 const getFileName = (headers) => {
   const disposition =
@@ -26,7 +24,7 @@ const getFileName = (headers) => {
         encodedMatch[1].trim().replace(/^["']|["']$/g, "")
       );
     } catch {
-      // Fall back to regular filename.
+      // Continue with regular filename.
     }
   }
 
@@ -78,7 +76,6 @@ const getErrorMessage = async (error) => {
     data?.message ||
     data?.error ||
     data?.userMessage ||
-    error?.message ||
     DEFAULT_ERROR
   );
 };
@@ -109,19 +106,25 @@ const isEmptyFile = (fileData) => {
 
 const useDataGridExport = () => {
   const { callApi } = useApi();
-  const snackbar = useCustomSnackbar();
 
   const [exporting, setExporting] = useState(false);
   const exportingRef = useRef(false);
 
   const exportExcel = useCallback(
     async ({ apiUrl, method = "GET" } = {}) => {
-      if (!apiUrl || exportingRef.current) return;
+      if (!apiUrl) {
+        return {
+          status: "error",
+          message: "Export API URL is not configured.",
+        };
+      }
+
+      if (exportingRef.current) {
+        return { status: "cancelled" };
+      }
 
       exportingRef.current = true;
       setExporting(true);
-
-      let notification = null;
 
       try {
         const response = await callApi(
@@ -134,45 +137,39 @@ const useDataGridExport = () => {
           false
         );
 
-        // Only validate file content after a successful API response.
+        // Validate only a successfully completed API response.
         const fileData = response?.data;
 
         if (isEmptyFile(fileData)) {
-          notification = {
+          return {
+            status: "error",
             message: "The server returned an empty file. Please try again.",
-            severity: "error",
-          };
-        } else {
-          const fileName = getFileName(response?.headers);
-
-          downloadFile(fileData, "excel", fileName);
-
-          notification = {
-            message: `${fileName} downloaded successfully.`,
-            severity: "success",
           };
         }
+
+        const fileName = getFileName(response?.headers);
+
+        downloadFile(fileData, "excel", fileName);
+
+        return {
+          status: "success",
+          message: `${fileName} downloaded successfully.`,
+        };
       } catch (error) {
-        // Cancellation is intentional; do not show an empty-file
-        // or generic error notification.
         if (isCancellation(error)) {
-          return;
+          return { status: "cancelled" };
         }
 
-        notification = {
+        return {
+          status: "error",
           message: await getErrorMessage(error),
-          severity: "error",
         };
       } finally {
         exportingRef.current = false;
         setExporting(false);
       }
-
-      if (notification) {
-        snackbar(notification.message, notification.severity);
-      }
     },
-    [callApi, snackbar]
+    [callApi]
   );
 
   return {
@@ -182,3 +179,148 @@ const useDataGridExport = () => {
 };
 
 export default useDataGridExport;
+
+
+
+import { useCallback, useEffect, useState } from "react";
+import { Box, Button, Tooltip } from "@mui/material";
+import { Toolbar, useGridApiContext } from "@mui/x-data-grid";
+
+import RestartAltOutlinedIcon from "@mui/icons-material/RestartAltOutlined";
+
+import DataGridQuickSearch from "./DataGridQuickSearch";
+import DataGridFilterMenu from "./DataGridFilterMenu";
+import DataGridColumnMenu from "./DataGridColumnMenu";
+import DataGridDensityMenu from "./DataGridDensityMenu";
+import DataGridExportButton from "./DataGridExportButton";
+
+import useDataGridExport from "../../hooks/useDataGridExport";
+import useCustomSnackbar from "../../utils/useCustomSnackbar";
+import toolbarStyles from "./DataGridToolbarStyles";
+
+const CustomDataGridToolbar = ({ exportConfig }) => {
+  const apiRef = useGridApiContext();
+
+  const { exportExcel, exporting } = useDataGridExport();
+  const snackbar = useCustomSnackbar();
+
+  const [resetKey, setResetKey] = useState(0);
+  const [isModified, setIsModified] = useState(false);
+
+  const checkGridModified = useCallback(() => {
+    const filterModel = apiRef.current.state.filter.filterModel;
+    const columnVisibilityModel =
+      apiRef.current.state.columns.columnVisibilityModel;
+    const density = apiRef.current.state.density;
+
+    const hasFilters =
+      (filterModel.items || []).some(
+        (item) =>
+          item.field &&
+          item.operator &&
+          item.value !== undefined
+      ) ||
+      (filterModel.quickFilterValues || []).length > 0;
+
+    const hasHiddenColumns = Object.values(
+      columnVisibilityModel || {}
+    ).some((visible) => visible === false);
+
+    const hasModifiedDensity = density !== "standard";
+
+    setIsModified(
+      hasFilters || hasHiddenColumns || hasModifiedDensity
+    );
+  }, [apiRef]);
+
+  useEffect(() => {
+    const events = [
+      "filterModelChange",
+      "columnVisibilityModelChange",
+      "densityChange",
+    ];
+
+    const unsubscribers = events.map((event) =>
+      apiRef.current.subscribeEvent(event, checkGridModified)
+    );
+
+    checkGridModified();
+
+    return () => {
+      unsubscribers.forEach((unsubscribe) => unsubscribe());
+    };
+  }, [apiRef, checkGridModified]);
+
+  const handleReset = () => {
+    apiRef.current.setFilterModel({
+      items: [],
+      quickFilterValues: [],
+    });
+
+    apiRef.current.setColumnVisibilityModel({});
+    apiRef.current.setDensity("standard");
+
+    setResetKey((previous) => previous + 1);
+    setIsModified(false);
+  };
+
+  // Export and snackbar handling are managed here.
+  const handleExport = async () => {
+    if (exporting) return;
+
+    const result = await exportExcel(exportConfig);
+
+    if (!result || result.status === "cancelled") {
+      return;
+    }
+
+    if (result.status === "success") {
+      snackbar(result.message, "success");
+      return;
+    }
+
+    if (result.status === "error") {
+      snackbar(result.message, "error");
+    }
+  };
+
+  return (
+    <Toolbar sx={toolbarStyles.toolbar}>
+      <Box sx={toolbarStyles.topRow}>
+        <Box sx={toolbarStyles.searchContainer}>
+          <DataGridQuickSearch key={resetKey} />
+        </Box>
+
+        <Box sx={toolbarStyles.actions}>
+          <DataGridFilterMenu />
+
+          <DataGridColumnMenu />
+
+          <DataGridDensityMenu />
+
+          {isModified && (
+            <Tooltip title="Reset grid preferences">
+              <Button
+                onClick={handleReset}
+                color="inherit"
+                sx={toolbarStyles.actionButton}
+                startIcon={
+                  <RestartAltOutlinedIcon fontSize="small" />
+                }
+              >
+                Reset
+              </Button>
+            </Tooltip>
+          )}
+
+          <DataGridExportButton
+            exporting={exporting}
+            onClick={handleExport}
+          />
+        </Box>
+      </Box>
+    </Toolbar>
+  );
+};
+
+export default CustomDataGridToolbar;
